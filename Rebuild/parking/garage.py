@@ -128,9 +128,6 @@ def dispatch(arguments, root=DEFAULT_ROOT, progress=None):
     operations=Operations(workflow)
     reply=dict(ok=True,windows=[],cars=[],archives=[],warnings=[],message='',error=None,
                error_code=None,operation_status=None,operation_id=None,confirmation=None,verified_archived_ids=[],settings=Settings(root).read_optional())
-    if scope is None and root == DEFAULT_ROOT:
-        from .legacy import import_parked
-        reply['warnings'].extend(import_parked(store, Path.home()/'Library/Application Support/Car Park'))
     action=args[0] if args else 'list'
     try:
         if action not in ('list','scan','settings') and not (live or scope):

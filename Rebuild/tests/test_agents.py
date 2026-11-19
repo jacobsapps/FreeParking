@@ -11,7 +11,7 @@ sys.path.insert(0,str(Path(__file__).parents[1]))
 from parking.agents import Claude, Codex, command
 from parking.model import ParkingError, Process, Tab, Uncertain
 from parking.settings import Settings, DEFAULTS, continuation_message
-from parking.service import dispatch
+from parking.garage import dispatch
 
 
 class AgentContracts(unittest.TestCase):
@@ -195,3 +195,69 @@ class AgentContracts(unittest.TestCase):
         p.all.return_value={31:dict(started='birth',tty='/dev/test',executable='/different/program')}
         with self.assertRaises(ParkingError):finish_client_close(self.tab,p,Mock())
         p.send_signal.assert_not_called()
+
+    def test_closed_client_that_lost_its_terminal_is_still_stopped(self):
+        # After a tab's shell exits the kernel reports no tty for a surviving agent.
+        from parking.agents import finish_client_close
+        provider,_=self.native_claude();p=provider.processes
+        p.all.return_value={31:dict(started='birth',tty='/dev/??',executable='/bin/claude')}
+        def stopped(*args):p.all.return_value={}
+        p.send_signal.side_effect=stopped
+        permit=Mock();finish_client_close(self.tab,p,permit)
+        permit.assert_called_once()
+        self.assertEqual(p.send_signal.call_args.args[0],dict(pid=31,started='birth',tty='/dev/test',terminal_closed=True))
+
+    def test_closed_client_on_another_terminal_is_refused(self):
+        from parking.agents import finish_client_close
+        provider,_=self.native_claude();p=provider.processes
+        p.all.return_value={31:dict(started='birth',tty='/dev/other',executable='/bin/claude')}
+        permit=Mock()
+        with self.assertRaises(ParkingError):finish_client_close(self.tab,p,permit)
+        permit.assert_not_called();p.send_signal.assert_not_called()
+
+    def test_closed_client_in_another_folder_is_refused(self):
+        from parking.agents import finish_client_close
+        provider,_=self.native_claude();p=provider.processes
+        p.all.return_value={31:dict(started='birth',tty='/dev/??',executable='/bin/claude')}
+        p.cwd.return_value='/somewhere/else'
+        with self.assertRaises(ParkingError):finish_client_close(self.tab,p,Mock())
+        p.send_signal.assert_not_called()
+
+    def test_client_exiting_during_the_check_counts_as_closed(self):
+        from parking.agents import finish_client_close
+        provider,_=self.native_claude();p=provider.processes
+        p.all.return_value={31:dict(started='birth',tty='/dev/test',executable='/bin/claude')}
+        def gone(pid):
+            p.all.return_value={}
+            raise ParkingError('Native process inspection failed: No such process')
+        p.cwd.side_effect=gone
+        permit=Mock();finish_client_close(self.tab,p,permit)
+        permit.assert_not_called();p.send_signal.assert_not_called()
+
+    def test_unreadable_folder_of_a_live_client_is_refused(self):
+        from parking.agents import finish_client_close
+        provider,_=self.native_claude();p=provider.processes
+        p.all.return_value={31:dict(started='birth',tty='/dev/test',executable='/bin/claude')}
+        p.cwd.side_effect=ParkingError('denied')
+        with self.assertRaises(ParkingError):finish_client_close(self.tab,p,Mock())
+        p.send_signal.assert_not_called()
+
+    def test_missing_cli_is_named_instead_of_a_bare_helper_failure(self):
+        from parking.agents import preflight_executable
+        with self.assertRaisesRegex(ParkingError,'Cannot find free-parking-no-such-agent .*Nothing closed'):
+            preflight_executable('free-parking-no-such-agent')
+
+    def test_cli_installed_only_in_local_bin_is_found_and_launch_uses_the_same_rule(self):
+        import os, stat
+        from unittest.mock import patch
+        from parking.agents import preflight_executable, command, AGENT_PATH
+        home=self.root/'home with space';(home/'.local/bin').mkdir(parents=True)
+        tool=home/'.local/bin/free-parking-test-agent';tool.write_text('#!/bin/sh\necho launched\n')
+        tool.chmod(tool.stat().st_mode|stat.S_IXUSR)
+        with patch.dict(os.environ,dict(HOME=str(home),PATH='/usr/bin:/bin:/usr/sbin:/sbin')):
+            preflight_executable('free-parking-test-agent')
+            launch=shlex.split(command(self.tab,str(uuid.uuid4()),['free-parking-test-agent']))
+            import subprocess
+            result=subprocess.run(launch,capture_output=True,text=True,timeout=30)
+        self.assertIn(AGENT_PATH,launch[2])
+        self.assertEqual((result.returncode,result.stdout.split('\a')[-1].strip()),(0,'launched'))

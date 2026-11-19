@@ -9,6 +9,11 @@ import time
 from .model import ParkingError, Uncertain, NotSubmitted
 
 
+# What the kernel reports for a process whose terminal has gone: once a closed
+# tab's shell exits, an agent that is still shutting down loses its tty.
+DETACHED_TTY = '/dev/??'
+
+
 @timed('subprocess')
 def run(argv, timeout=15, allow_no_matches=False):
     event('subprocess.request', executable=Path(argv[0]).name)
@@ -192,7 +197,8 @@ class Processes:
             if number not in (signal.SIGINT, signal.SIGTERM):
                 raise ParkingError('Unsupported agent signal.')
             current = self.all().get(saved['pid'])
-            if not current or current['started'] != saved['started'] or current['tty'] != saved['tty']:
+            ttys = (saved['tty'], DETACHED_TTY) if saved.get('terminal_closed') else (saved['tty'],)
+            if not current or current['started'] != saved['started'] or current['tty'] not in ttys:
                 raise ParkingError('Agent process identity changed; no signal sent.')
             if '/app-server-daemon/' in current['executable']:
                 raise ParkingError('Never signal the shared Codex server.')

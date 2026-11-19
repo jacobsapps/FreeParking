@@ -94,6 +94,19 @@ class MutationOutcomes(unittest.TestCase):
             with self.assertRaises(NotSubmitted): processes.send_signal(dict(pid=999, started='birth', tty='/dev/test'), 2)
             kill.assert_not_called()
 
+    def test_signal_accepts_a_lost_terminal_only_after_its_window_closed(self):
+        processes = Processes()
+        row = dict(pid=999, ppid=1, started='birth', tty='/dev/??', executable='/bin/claude')
+        with patch.object(processes, 'all', return_value={999: row}), patch('parking.adapters.os.kill') as kill:
+            with self.assertRaises(NotSubmitted): processes.send_signal(dict(pid=999, started='birth', tty='/dev/test'), 2)
+            kill.assert_not_called()
+            processes.send_signal(dict(pid=999, started='birth', tty='/dev/test', terminal_closed=True), 2)
+            kill.assert_called_once_with(999, 2)
+        row = dict(row, tty='/dev/other')
+        with patch.object(processes, 'all', return_value={999: row}), patch('parking.adapters.os.kill') as kill:
+            with self.assertRaises(NotSubmitted): processes.send_signal(dict(pid=999, started='birth', tty='/dev/test', terminal_closed=True), 2)
+            kill.assert_not_called()
+
     def test_codex_interruption_recovery_requires_exact_latest_turn(self):
         rpc = Mock(); provider = Codex(Mock(), rpc)
         tab = replace(self.desktop.source.tabs[0], provider='codex', turn_id='saved-turn')

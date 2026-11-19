@@ -180,10 +180,8 @@ The acceptance helper takes --run, a FRESH --directory, exact bundle --backend,
 --windows and --tabs; optional --busy and --allow-protected-additions.
 Start with ONE mixed window and promptly clean it up, using original receipts.
 The helper tests the production backend subprocess, not actual UI clicks.
-Rebuild/testing/ScopedAppControls.swift targets only the exact installed app
-PID, canonical test scope and control identifier. It cannot target normal live
-mode. It is not bundled. Full UI orchestration was a private local artifact and
-is not portable with this branch; it never completed an action in the old run.
+The scoped installed-app control helper (ScopedAppControls) never completed an
+action and was removed on 2026-11-19 together with the app's test-scope launch.
 App installation: bash scripts/build-app.sh --install, only after verification.
 It requires Free Parking to be quit, backs up the app and preserves recovery.
 Do not quit iTerm. Never leave an installed test-scoped app as the user's app.

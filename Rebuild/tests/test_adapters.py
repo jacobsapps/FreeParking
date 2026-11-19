@@ -13,7 +13,8 @@ sys.path.insert(0,str(Path(__file__).parents[2]/'Resources'))
 from parking.adapters import ITerm, Processes
 from parking.model import ParkingError, Process, Tab, Uncertain
 from parking.providers import Providers, Shell
-from parking.service import compose, dispatch
+from parking.service import compose
+from parking.garage import dispatch
 from parking.verifier import Observer
 
 
@@ -105,25 +106,12 @@ class BoundaryTests(unittest.TestCase):
     def test_list_is_disk_only_even_without_terminal_permissions(self):
         with tempfile.TemporaryDirectory() as folder,patch.object(ITerm,'windows',side_effect=AssertionError('Must not inspect')),patch.object(Processes,'all',side_effect=AssertionError('Must not inspect')):
             result=dispatch(['list'],root=Path(folder))
-        self.assertTrue(result['ok']);self.assertEqual(result['records'],[])
+        self.assertTrue(result['ok']);self.assertEqual((result['cars'],result['warnings']),([],[]))
 
-    def test_unscoped_mutations_rejected_before_any_inspection(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(ITerm,'windows',side_effect=AssertionError('Must not inspect')),patch.object(Processes,'all',side_effect=AssertionError('Must not inspect')):
+    def test_mutations_without_the_app_capability_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder,patch.object(ITerm,'call',side_effect=AssertionError('Must not change iTerm')):
             result=dispatch(['park','working','fingerprint'],root=Path(folder))
-        self.assertFalse(result['ok']);self.assertIn('gated off',result['error'])
-
-    def test_explicit_live_capability_only_dispatches_selected_window(self):
-        with tempfile.TemporaryDirectory() as folder,patch('parking.service.compose') as composer:
-            store,observer,flow=Mock(),Mock(),Mock()
-            store.root=Path(folder);store.all.return_value=[]
-            flow.park.return_value={'id':'owned-record','phase':'parked'}
-            composer.return_value=store,observer,flow
-            result=dispatch(['--live','park','chosen-window','captured-fingerprint'],root=Path(folder))
-            self.assertTrue(result['ok']);self.assertTrue(result['can_mutate'])
-            self.assertFalse(result['test_mode'])
-            flow.park.assert_called_once_with('chosen-window','captured-fingerprint')
-            observer.observe.assert_not_called()
-            self.assertTrue(composer.call_args.kwargs['live'])
+        self.assertFalse(result['ok']);self.assertIn('capability is required',result['error'])
 
     def test_process_changes_during_observation_fail_closed(self):
         with tempfile.TemporaryDirectory() as folder:

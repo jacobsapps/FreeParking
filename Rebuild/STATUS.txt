@@ -348,3 +348,46 @@ Outstanding acceptance:
   candidate; final deployment/publication is not yet complete.
 - The legacy uncertain partial-reopen record has not been discarded or replayed.
   Its original trigger is not established; no repair of that record is claimed.
+
+
+Repair and cleanup — 2026-11-19
+-------------------------------
+This section supersedes earlier statements about the September backend, legacy
+import, and unknown-permission behaviour.
+
+Fixed (versions 0.5.3 and 0.5.4):
+- Park failed with "Local helper failed with exit 1". The pre-park check looked
+  up claude in a login shell that never reads .zshrc. The check and the real
+  resume command now share one rule that also looks in ~/.local/bin, and a
+  missing CLI is named in the error.
+- Park stopped half-way after closing a window ("Closed terminal process changed
+  identity"). Once a closed tab's shell exits, the kernel reports /dev/?? as the
+  terminal of an agent still shutting down. That state is now accepted for a
+  closed window only; birth time, executable and folder stay exact. Agents the
+  app relaunched are their own session leader, which is why earlier live tests
+  never met this. A real pty test covers the kernel behaviour.
+- A click on a half-parked car now finishes parking in that same click.
+- Reopened tabs lost their permission mode. Claude 2.1.328 no longer publishes
+  permissionMode in its process registry and Codex modes were never captured, so
+  every tab reopened restricted. The mode is now read from each conversation's
+  own record: Claude's permission-mode transcript rows, and approval_mode plus
+  sandbox_policy in Codex's thread table. Unknown or unfamiliar values still
+  reopen restricted.
+- The footer no longer repeats old "Previous recovery" notices, and a current
+  error is shown before any older warning.
+
+Removed: the September backend (Resources/freeparking.py, iterm.js, iterm_api.py)
+with its tests and scripts/disposable-test.py; the temporary AppKit interface and
+its transport (Rebuild/App, Rebuild/backend.py, service.dispatch); the v1 importer
+(parking/legacy.py); parking/ports.py; ScopedAppControls and the app's test-scope
+launch; Resources/Info.plist; old-format fields in the Swift model. The files in
+~/Library/Application Support/Car Park/ are untouched and no longer read.
+
+Live testing uses Rebuild/lab.py, prove_agents.py and prove_garage.py with
+Resources/test_safety.py. Those scoped tools still run on the AppleScript and
+ps/lsof transport, not the native one the app uses.
+
+Evidence: 355 rebuild tests, 47 outer tests and the Swift model/contract checks
+pass. Jacob parked and reopened his own seven-tab window on 0.5.3. No live test
+windows were used for 0.5.4; its half-parked and permission changes are verified
+offline only, against real kernel behaviour and read-only real records.

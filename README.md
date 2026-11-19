@@ -6,8 +6,7 @@ A local macOS app for putting your **iTerm windows** away and
 resuming its Claude, Codex, idle folder and plain `caffeinate` tabs in their original order.
 
 The original parking-lot/car interface in `Sources/FreeParking/` runs on the fresh
-subsystem implementation in `Rebuild/`. The legacy backend is kept for comparison
-only and is not bundled in the app.
+subsystem implementation in `Rebuild/`. The September backend has been removed.
 
 ## Build and install
 
@@ -86,12 +85,10 @@ not guaranteed message delivery after every crash.
 
 The new journal is private local SQLite under
 `~/Library/Application Support/Free Parking/Recovery-v2/`.
-Legacy recovery under `~/Library/Application Support/Car Park/` is **unchanged**.
-Complete parked v1 saves with exact session IDs are copied into the new journal
-once; saved shell commands and old permission-bypass flags are never executed.
-An unfinished legacy launch is reported for review and retained, never replayed
-by guessing. **Garage → Show Previous Recovery Files** opens the originals.
-One unreadable record is reported separately and does not hide intact recoveries.
+Older saves under `~/Library/Application Support/Car Park/` are left **unchanged**
+and are no longer read by the app. **Garage → Show Previous Recovery Files** opens
+the originals. One unreadable record is reported separately and does not hide
+intact recoveries.
 
 ## Performance diagnostics
 

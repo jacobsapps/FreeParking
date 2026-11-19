@@ -61,13 +61,11 @@ struct ParkedCar: Decodable, Identifiable, Sendable {
     var windowTitle: String? = nil
     var restoredTargets: [String: RestoredTarget]? = nil
     var pendingTab: Int? = nil
-    var boundsPending: Bool? = nil
     var returnVerified: Bool? = nil
 
     struct RestoredTarget: Decodable, Sendable {
         let windowId: String
         let terminalId: String
-        var titlePending: Bool? = nil
     }
 
     /// Launch acknowledgements are not proof of a live conversation. They do
@@ -80,10 +78,6 @@ struct ParkedCar: Decodable, Identifiable, Sendable {
             guard let target = restoredTargets[String($0)] else { return false }
             return !target.windowId.isEmpty && !target.terminalId.isEmpty
         }
-    }
-    var awaitingTabNames: Bool {
-        allLaunchesRecorded && boundsPending != true &&
-            (restoredTargets?.values.contains { $0.titlePending == true } ?? false)
     }
     var tabNamesHelp: String {
         tabs.enumerated().map { "\($0.offset + 1). \($0.element.displayTitle)" }.joined(separator: "\n")
@@ -135,7 +129,7 @@ struct ParkedCar: Decodable, Identifiable, Sendable {
 
     func withStatus(_ status: String, note: String) -> ParkedCar {
         ParkedCar(id: id, createdAt: createdAt, status: status, note: note, tabs: tabs, filePath: filePath, windowTitle: windowTitle,
-                  restoredTargets: restoredTargets, pendingTab: pendingTab, boundsPending: boundsPending, returnVerified: returnVerified)
+                  restoredTargets: restoredTargets, pendingTab: pendingTab, returnVerified: returnVerified)
     }
 }
 
@@ -151,7 +145,6 @@ struct BackendResponse: Decodable, Sendable {
     let warnings: [String]
     let message: String?
     let error: String?
-    let errorCode: String?
     let archives: [ParkedCar]?
     let verifiedArchivedIds: [String]?
     var settings: ParkingPreferences? = nil
@@ -175,21 +168,17 @@ enum OperationCompletion {
             guard response.operationStatus == "checking" else { break }
             response = try invoke(["check", operationID])
         }
+        // A window that closed before its parking finished completes in the
+        // same click as its status check. Finishing never reopens tabs.
+        if arguments.first == "check",
+           response.cars.first(where: { $0.id == operationID })?.status == "finish_parking" {
+            response = try invoke(["finish-parking", operationID])
+        }
         return response
     }
 }
 
 enum LocalBackend {
-    static var testScope: String? {
-        #if DEBUG
-        let prefix = "--test-scope="
-        return ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix(prefix) })
-            .map { String($0.dropFirst(prefix.count)) }
-        #else
-        return nil
-        #endif
-    }
-
     static func call(_ arguments: [String], progress: (@Sendable (BackendProgress) -> Void)? = nil) throws -> BackendResponse {
         guard !PreviewMode.enabled else {
             throw BackendError("Terminal access is disabled in the UI preview.")
@@ -213,8 +202,7 @@ enum LocalBackend {
         defer { performanceLog.info("helper.end seconds=\(Date().timeIntervalSince(started), privacy: .public)") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        let scopeArguments = testScope.map { ["--test-scope", $0] } ?? ["--live"]
-        process.arguments = [script.path] + scopeArguments + ["--progress"] + arguments
+        process.arguments = [script.path, "--live", "--progress"] + arguments
         let output = Pipe()
         process.standardOutput = output
         // A separate file avoids pipe deadlocks if macOS emits long permission errors.
@@ -560,10 +548,7 @@ final class Garage: ObservableObject {
                 }
                 message = response.message ?? ""
                 if !response.ok { failure = response.error ?? "The operation did not finish." }
-                if response.errorCode == "automation_denied" {
-                    automationDenied = true
-                    problem = response.error
-                } else if response.ok && arguments.first == "scan" { automationDenied = false }
+                if response.ok && arguments.first == "scan" { automationDenied = false }
                 if !response.warnings.isEmpty {
                     // Storage-wide warnings must not disappear with one car.
                     problem = response.warnings.joined(separator: "\n")
@@ -580,7 +565,7 @@ final class Garage: ObservableObject {
                     carIssues[carID] = CarIssue(summary: removingCar ? "Couldn’t archive car" : "Couldn’t finish reopening",
                                                detail: failure)
                 } else if problem == nil { problem = failure }
-                else if problem != failure { problem = [problem!, failure].joined(separator: "\n") }
+                else if problem != failure { problem = [failure, problem!].joined(separator: "\n") }
             }
             if let carID, cars.contains(where: { $0.id == carID }) {
                 departingAt[carID] = nil

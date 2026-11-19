@@ -7,8 +7,9 @@ from pathlib import Path
 import shlex
 import time
 import uuid
+from .adapters import DETACHED_TTY
 from .model import ParkingError, Process, Tab, Uncertain, NotSubmitted
-from .permissions import launch_flags, CLAUDE_MODES
+from .permissions import launch_flags, codex_permissions, CLAUDE_MODES
 
 
 # The app and iTerm's new-tab commands get the Dock's PATH plus .zprofile, never
@@ -61,12 +62,20 @@ def finish_client_close(tab, processes, authorize):
     try:
         live = processes.all().get(tab.process.pid)
         if not live or live['started'] != tab.process.started: return
-        if live['tty'] != tab.tty or live['executable'] != tab.process.executable or processes.cwd(tab.process.pid) != tab.cwd:
+        # The terminal is already closed, so the saved tty or none at all are
+        # both this process. Birth time, executable and folder stay exact.
+        if live['tty'] not in (tab.tty, DETACHED_TTY) or live['executable'] != tab.process.executable:
+            raise ParkingError('Closed terminal process changed identity. No signal sent.')
+        try: folder = processes.cwd(tab.process.pid)
+        except ParkingError:
+            if client_closed(tab, processes): return  # It exited while being checked.
+            raise
+        if folder != tab.cwd:
             raise ParkingError('Closed terminal process changed identity. No signal sent.')
         authorize()
     except Exception as error:
         raise NotSubmitted(str(error)) from error
-    processes.send_signal(dict(pid=tab.process.pid,started=tab.process.started,tty=tab.tty),
+    processes.send_signal(dict(pid=tab.process.pid,started=tab.process.started,tty=tab.tty,terminal_closed=True),
                           signal.SIGINT if tab.provider == 'claude' else signal.SIGTERM)
     with span('agent.wait_for_exit', provider=tab.provider):
         deadline=time.monotonic()+45
@@ -109,14 +118,46 @@ class Claude:
                 if entry.get('sessionId') == sid and entry.get('cwd') == cwd: return paths[0]
         raise ParkingError('Claude transcript does not confirm this conversation and folder.')
 
+    @staticmethod
+    def recorded_mode(path, sid, tail=262144):
+        """The permission mode Claude last wrote for this exact conversation.
+
+        Claude appends a permission-mode row whenever the mode is set or changed.
+        Optional evidence: an unreadable transcript saves no mode, never blocks.
+        """
+        def latest(lines):
+            mode = None
+            for line in lines:
+                if b'"permission-mode"' not in line: continue
+                try: entry = json.loads(line)
+                except ValueError: continue
+                if (isinstance(entry, dict) and entry.get('type') == 'permission-mode'
+                        and entry.get('sessionId') == sid):
+                    value = entry.get('permissionMode')
+                    value = 'manual' if value == 'default' else value  # Older name for the same mode.
+                    mode = value if isinstance(value, str) and value in CLAUDE_MODES else None
+            return mode
+        try:
+            with path.open('rb') as stream:
+                size = stream.seek(0, 2)
+                stream.seek(max(0, size - tail))
+                lines = stream.read().split(b'\n')
+                mode = latest(lines[1:] if size > tail else lines)
+                if mode or size <= tail: return mode
+                stream.seek(0)
+                return latest(stream)
+        except OSError:
+            return None
+
     @timed('agent.identify')
     def identify(self, session, processes):
         _, process = exact_process(session, processes, self.name)
         record = self.registry(process)
-        self.saved(record['sessionId'],record['cwd'])
+        path = self.saved(record['sessionId'],record['cwd'])
         state = {'busy':'running','idle':'idle','waiting':'waiting'}.get(record.get('status'),'unknown')
         mode = record.get('permissionMode')
-        permissions = dict(mode=mode) if isinstance(mode, str) and mode in CLAUDE_MODES else {}
+        if not (isinstance(mode, str) and mode in CLAUDE_MODES): mode = self.recorded_mode(path, record['sessionId'])
+        permissions = dict(mode=mode) if mode else {}
         return Tab(session['id'],session['tty'],session.get('title',''),self.name,record['sessionId'],record['cwd'],process,state,
                    permissions=permissions)
 
@@ -344,7 +385,32 @@ class Codex:
         if thread['cwd']!=cwd:raise ParkingError('Codex process and thread folder disagree.')
         turn=self.active_turn(thread)
         state='running' if turn else ('idle' if thread['status']['type'] in ('idle','notLoaded') else 'waiting')
-        return Tab(session['id'],session['tty'],session.get('title',''),self.name,sid,cwd,process,state,turn or '')
+        return Tab(session['id'],session['tty'],session.get('title',''),self.name,sid,cwd,process,state,turn or '',
+                   permissions=self.recorded_permissions(sid,cwd))
+
+    def recorded_permissions(self, sid, cwd):
+        """Sandbox and approval mode Codex stored for this exact thread and folder.
+
+        Optional evidence: anything unreadable or unfamiliar saves no mode.
+        """
+        import sqlite3
+        from contextlib import closing
+        try:
+            with closing(sqlite3.connect((self.root/'state_5.sqlite').as_uri()+'?mode=ro', uri=True)) as db:
+                row = db.execute('SELECT approval_mode,sandbox_policy,cwd FROM threads WHERE id=?',(sid,)).fetchone()
+            if not row or row[2] != cwd: return {}
+            policy = json.loads(row[1])
+            kind = policy.get('type')
+            if kind == 'disabled': sandbox = 'danger-full-access'
+            elif kind == 'read-only': sandbox = 'read-only'
+            elif kind == 'managed':
+                entries = policy['file_system']['entries']
+                sandbox = 'workspace-write' if any(e.get('access') == 'write' for e in entries) else 'read-only'
+            else: return {}
+            value = dict(sandbox=sandbox, approval=row[0])
+            return value if codex_permissions(value) == value else {}
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, IndexError):
+            return {}
 
     @staticmethod
     def active_turn(thread):

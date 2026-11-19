@@ -5,6 +5,3 @@ cd "$(dirname "$0")/.."
 mkdir -p .build/rebuild-module-cache
 swiftc -module-cache-path .build/rebuild-module-cache \
   Rebuild/testing/CloseConfirmation.swift -o .build/rebuild-close-confirmation
-
-swiftc -module-cache-path .build/rebuild-module-cache \
-  Rebuild/testing/ScopedAppControls.swift -o .build/rebuild-scoped-app-controls

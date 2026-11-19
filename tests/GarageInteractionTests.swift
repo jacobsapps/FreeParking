@@ -31,7 +31,7 @@ struct GarageInteractionTests {
         streaming.beginOpening(b.id)
         precondition(streaming.departingAt[b.id] != nil && streaming.cars.count == 1)
         var streamed = b.withStatus("restoring", note: "Opening")
-        streamed.restoredTargets = ["0": .init(windowId: "returned", terminalId: "first", titlePending: nil)]
+        streamed.restoredTargets = ["0": .init(windowId: "returned", terminalId: "first")]
         streaming.applyProgress(.init(progress: "1 tab opened", car: streamed, phase: "checking"))
         precondition(streaming.cars[0].openedTabCount == 1 && streaming.archives.isEmpty)
         for index in 0..<4 {
@@ -46,25 +46,22 @@ struct GarageInteractionTests {
         // "restoring" when only title readback failed. Do not report missing tabs.
         var pendingTitles = a.withStatus("restoring", note: "Restoring tab 3.")
         pendingTitles.restoredTargets = Dictionary(uniqueKeysWithValues: a.tabs.indices.map {
-            (String($0), ParkedCar.RestoredTarget(windowId: "fixture-window", terminalId: "fixture-\($0)", titlePending: true))
+            (String($0), ParkedCar.RestoredTarget(windowId: "fixture-window", terminalId: "fixture-\($0)"))
         })
-        precondition(pendingTitles.allLaunchesRecorded && pendingTitles.awaitingTabNames)
+        precondition(pendingTitles.allLaunchesRecorded)
         precondition(pendingTitles.hasReturned)
         precondition(garage.issue(for: pendingTitles) == nil)
         precondition(pendingTitles.statusLabel == "Opened, awaiting check")
         precondition(pendingTitles.tabNamesHelp == "1. Update the website\n2. Refactor the command parser\n3. Sketch a small prototype")
         var partial = pendingTitles
         partial.restoredTargets?.removeValue(forKey: "2")
-        precondition(!partial.allLaunchesRecorded && !partial.awaitingTabNames)
+        precondition(!partial.allLaunchesRecorded)
         precondition(partial.openedTabCount == 2 && partial.partialRestoreLabel == "2 of 3 tabs opened")
         precondition(pendingTitles.openedTabCount == 3 && pendingTitles.partialRestoreLabel == nil)
         precondition(garage.issue(for: partial)?.summary == "Opening incomplete")
         var ambiguous = pendingTitles
         ambiguous.pendingTab = 2
-        precondition(!ambiguous.allLaunchesRecorded && !ambiguous.awaitingTabNames)
-        var pendingBounds = pendingTitles
-        pendingBounds.boundsPending = true
-        precondition(pendingBounds.allLaunchesRecorded && !pendingBounds.awaitingTabNames)
+        precondition(!ambiguous.allLaunchesRecorded)
 
         let failedParking = b.withStatus("attention", note: "Parking did not finish")
         precondition(garage.issue(for: failedParking)?.summary == "Parking incomplete")
@@ -133,10 +130,8 @@ struct GarageInteractionTests {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let response = try decoder.decode(BackendResponse.self, from: Data(#"{"ok":true,"windows":[],"cars":[],"warnings":[],"verified_archived_ids":["sample-car"]}"#.utf8))
         precondition(response.verifiedArchivedIds == ["sample-car"])
-        let denial = try decoder.decode(BackendResponse.self, from: Data(#"{"ok":false,"windows":[],"cars":[],"warnings":[],"error_code":"automation_denied","error":"Permission denied"}"#.utf8))
-        precondition(denial.errorCode == "automation_denied")
         let journal = try decoder.decode(ParkedCar.self, from: Data(#"{"id":"fixture","created_at":"2026-10-08T09:00:00Z","status":"restoring","note":"Restoring tab 1.","file_path":"/fixture","tabs":[{"index":0,"title":"Actual tab name","terminal_id":"original","provider":"shell","session_id":"","cwd":"/fixture","issue":""}],"restored_targets":{"0":{"window_id":"returned","terminal_id":"returned-tab","title_pending":true}},"pending_tab":null,"bounds_pending":false}"#.utf8))
-        precondition(journal.awaitingTabNames && journal.allLaunchesRecorded)
+        precondition(journal.allLaunchesRecorded)
         precondition(journal.tabNamesHelp == "1. Actual tab name")
         var unverifiedV2 = pendingTitles
         unverifiedV2.returnVerified = false
@@ -157,6 +152,20 @@ struct GarageInteractionTests {
         }
         precondition(pending.operationStatus == "checking" && completionCalls.count == 3)
         precondition(completionCalls.filter { $0.first == "restore" }.count == 1)
+        // A half-parked car finishes parking in the same click as its check,
+        // and that click never reopens it.
+        let halfParkedReply = try decoder.decode(BackendResponse.self, from: Data((#"{"ok":false,"windows":[],"warnings":[],"operation_status":"needs_action","operation_id":"fixture","cars":["#
+            + String(decoding: try JSONSerialization.data(withJSONObject: ["id": "fixture", "created_at": "2026-10-08T09:00:00Z", "status": "finish_parking", "note": "", "file_path": "/fixture", "tabs": []]), as: UTF8.self) + "]}").utf8))
+        completionCalls = []
+        let finished = try OperationCompletion.call(["check", "fixture"]) { args in
+            completionCalls.append(args)
+            return args.first == "check" ? halfParkedReply : completedReply
+        }
+        precondition(finished.operationStatus == "completed")
+        precondition(completionCalls == [["check", "fixture"], ["finish-parking", "fixture"]])
+        completionCalls = []
+        _ = try OperationCompletion.call(["check", "owned-record"]) { args in completionCalls.append(args); return completedReply }
+        precondition(completionCalls == [["check", "owned-record"]])
         var checkingCar = unverifiedV2.withStatus("checking", note: "Original unconfirmed request")
         checkingCar.returnVerified = false
         precondition(checkingCar.isChecking && !checkingCar.hasReturned && !checkingCar.needsAttention)
