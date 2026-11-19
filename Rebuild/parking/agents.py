@@ -11,13 +11,20 @@ from .model import ParkingError, Process, Tab, Uncertain, NotSubmitted
 from .permissions import launch_flags, CLAUDE_MODES
 
 
+# The app and iTerm's new-tab commands get the Dock's PATH plus .zprofile, never
+# .zshrc. Claude's own installer puts it in ~/.local/bin, which is often added
+# only in .zshrc. The check and the real resume command share this one rule.
+AGENT_PATH = 'export PATH="$PATH:$HOME/.local/bin"'
+
+
 @timed('agent.executable')
 def preflight_executable(executable):
     from .adapters import run
-    # The same login-shell PATH used by the actual new terminal command.
-    path = run(['/bin/zsh', '-lc', 'command -v -- '+shlex.quote(executable)]).strip().splitlines()
+    # A failed lookup exits 1 silently; report which agent is missing instead.
+    path = run(['/bin/zsh', '-lc', AGENT_PATH+' && command -v -- '+shlex.quote(executable)],
+               allow_no_matches=True).strip().splitlines()
     if not path or not Path(path[-1]).is_file():
-        raise ParkingError('Cannot find '+executable+' in your login shell. Nothing closed.')
+        raise ParkingError('Cannot find '+executable+' in your login shell or ~/.local/bin, so it could not be reopened. Nothing closed.')
 
 
 def command(tab, receipt, argv, prompt=None):
@@ -29,7 +36,7 @@ def command(tab, receipt, argv, prompt=None):
         if not prompt.strip() or '\0' in prompt: raise ParkingError('Invalid continuation message.')
         args.append(prompt)
     body = ('cd ' + shlex.quote(tab.cwd) + " && printf '\\033]1337;SetUserVar=freeParkingReceipt="
-            + token + "\\007' && exec " + shlex.join(args))
+            + token + "\\007' && " + AGENT_PATH + " && exec " + shlex.join(args))
     return shlex.join(['/bin/zsh', '-lc', body])
 
 
