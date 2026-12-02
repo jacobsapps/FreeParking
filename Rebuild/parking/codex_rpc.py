@@ -1,6 +1,7 @@
 """Bounded WebSocket/JSON-RPC over Codex's existing local Unix socket.
 
-No server is started, updated or signalled. No remote listener or dependency.
+The shared server is never started, updated or signalled. While none is running,
+saved-thread checks use a private stdio server. No remote listener or dependency.
 """
 from .diagnostics import timed, event
 
@@ -10,8 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
+import subprocess
 import time
 import uuid
 from .model import ParkingError, Uncertain, NotSubmitted
@@ -82,12 +85,94 @@ class LocalWebSocket:
             if a&0x80:return json.loads(message)
 
 
+# All a reopen needs before its first Codex tab exists. Identifying live tabs is
+# deliberately absent: only the shared server knows which tab holds which thread.
+PRIVATE_METHODS=('thread/read','thread/turns/list','thread/unarchive')
+
+
+class PrivateServer:
+    """Codex's app server on stdio, for this process alone.
+
+    After a restart no shared server is running, yet a reopen must verify and
+    unarchive saved threads before any Codex tab exists. Starting the shared
+    server here makes the first Codex tab stop and ask to restart it with its own
+    settings, so that start is left to Codex itself.
+    """
+    def __init__(self, argv):
+        self.process=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        self.connection=self;self.timeout=30;self.buffer=b''
+
+    def settimeout(self,seconds):self.timeout=seconds
+
+    def alive(self):return self.process.poll() is None
+
+    def send(self,value,opcode=1):
+        self.process.stdin.write(json.dumps(value).encode()+b'\n');self.process.stdin.flush()
+
+    def receive(self):
+        deadline=time.monotonic()+self.timeout
+        while b'\n' not in self.buffer:
+            ready,_,_=select.select([self.process.stdout],[],[],max(0,deadline-time.monotonic()))
+            if not ready:raise socket.timeout()
+            data=os.read(self.process.stdout.fileno(),65536)
+            if not data:raise Uncertain('Codex closed the local connection.')
+            self.buffer+=data
+            if len(self.buffer)>8*1024*1024:raise ParkingError('Codex response exceeded the size limit.')
+        line,self.buffer=self.buffer.split(b'\n',1)
+        return json.loads(line)
+
+    def close(self):
+        for stream in (self.process.stdin,self.process.stdout):
+            try:stream.close()
+            except OSError:pass
+        try:self.process.wait(5)  # It exits by itself once its input closes.
+        except subprocess.TimeoutExpired:
+            self.process.kill();self.process.wait()
+
+
+def private_server_command(executable='codex'):
+    # Prefer the build the shared server runs, so both agree on the saved state.
+    managed=Path.home()/'.codex/packages/app-server-daemon/current/bin/codex'
+    if managed.is_file():return [str(managed),'app-server']
+    from .agents import AGENT_PATH
+    import shlex
+    return ['/bin/zsh','-lc',AGENT_PATH+' && exec '+shlex.quote(executable)+' app-server']
+
+
 class CodexRPC:
     def __init__(self, executable='codex', socket=None, authorize_interrupt=None):
         self.socket=Path(socket) if socket else Path.home()/'.codex/app-server-control/app-server-control.sock'
         self.authorize_interrupt=authorize_interrupt
         self._session=None
         self._next_id=0
+        # Fixture sockets never reach a real Codex.
+        self.private_command=None if socket else (lambda:private_server_command(executable))
+        self._private=None
+
+    def close_private(self):
+        if self._private is not None:
+            self._private.close();self._private=None
+
+    def open(self,method):
+        """The transport for one call, and whether this call must close it."""
+        if self._session is not None:return self._session,False
+        if self.socket.is_socket():
+            try:
+                transport=LocalWebSocket(self.socket)
+                self.close_private()
+                return transport,True
+            except (ConnectionRefusedError,FileNotFoundError):
+                # A socket left behind by a server that is gone.
+                if self.private_command is None or method not in PRIVATE_METHODS:raise
+        if self.private_command is None or method not in PRIVATE_METHODS:
+            raise ParkingError('The existing local Codex server is not available.')
+        if self._private is not None and not self._private.alive():self.close_private()
+        if self._private is None:
+            import atexit
+            event('codex.private_server')
+            self._private=PrivateServer(self.private_command())
+            atexit.register(self.close_private)
+        return self._private,False
 
     @contextmanager
     def connected(self):
@@ -101,12 +186,11 @@ class CodexRPC:
     def call(self, method, params, mutation=False, authorize=None):
         event("codex.request", method=method, mutation=mutation)
         try:
-            if not self.socket.is_socket():raise ParkingError('The existing local Codex server is not available.')
-            transport=self._session or LocalWebSocket(self.socket)
+            transport,owned=self.open(method)
         except Exception as error:
             if mutation: raise NotSubmitted(str(error)) from error
             raise
-        submitted=False
+        submitted=completed=False
         deadline=time.monotonic()+30
         def response(identifier):
             for _ in range(1000):
@@ -135,14 +219,16 @@ class CodexRPC:
             transport.connection.settimeout(30)
             submitted=True  # A partial send is uncertain too; never replay it automatically.
             transport.send(dict(id=identifier,method=method,params=params))
-            return response(identifier)
+            result=response(identifier);completed=True
+            return result
         except Exception as error:
             if mutation and not submitted: raise NotSubmitted(str(error)) from error
             if isinstance(error, (TimeoutError,socket.timeout)):
                 raise Uncertain('Codex request timed out; no automatic replay.') from error
             raise
         finally:
-            if self._session is None:transport.close()
+            if owned:transport.close()
+            elif transport is self._private and not completed:self.close_private()  # Never reuse a half-read reply.
 
     @timed('codex.read')
     def read(self,sid):

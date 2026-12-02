@@ -391,3 +391,24 @@ Evidence: 355 rebuild tests, 47 outer tests and the Swift model/contract checks
 pass. Jacob parked and reopened his own seven-tab window on 0.5.3. No live test
 windows were used for 0.5.4; its half-parked and permission changes are verified
 offline only, against real kernel behaviour and read-only real records.
+
+Reopening after a restart — 2026-12-02
+--------------------------------------
+Fixed (version 0.5.6):
+- After the Mac restarted, a window with a Codex tab refused to reopen ("The
+  existing local Codex server is not available"). Reopening checked and
+  unarchived every saved Codex thread through the shared server, and after a
+  restart none is running until the first Codex tab starts one.
+- While no shared server is running, thread/read, thread/turns/list and
+  thread/unarchive now go to a private stdio app server (Codex's own binary),
+  which exits with the helper. Identifying live tabs still needs the shared
+  server and is refused otherwise.
+- The shared server is still never started here. Starting it with
+  `codex app-server daemon start` was tried and rejected: the first Codex tab
+  then stops on "Background server has incompatible feature settings" and the
+  reopen waits for an answer.
+
+Evidence: 363 rebuild tests and 47 outer tests pass. On a disposable Codex
+thread, archived on the shared server, the private server read and unarchived it
+and exited, and the shared server kept running. A whole reopen after a real
+restart has not been run on this version.

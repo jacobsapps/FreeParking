@@ -142,3 +142,88 @@ class SubmissionBoundaryTests(unittest.TestCase):
         with patch('parking.codex_rpc.time.monotonic', side_effect=lambda: now[0]):
             self.assertEqual(self.mutate(authorize), {})
         self.assertEqual([p['method'] for p in self.sent].count('thread/unarchive'), 1)
+
+
+FAKE_SERVER = r"""
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' not in message: continue
+    if message['method'] == 'initialize':
+        print(json.dumps(dict(method='remoteControl/status/changed', params={})), flush=True)
+    if message['method'] == 'thread/silent': sys.exit(0)  # Dies without replying.
+    print(json.dumps(dict(id=message['id'], result=dict(method=message['method'], pid=__import__('os').getpid()))), flush=True)
+"""
+
+
+class PrivateServerTests(unittest.TestCase):
+    """After a restart no shared Codex server exists; reopening must not need one."""
+    def setUp(self):
+        import sys
+        from unittest.mock import Mock
+        from parking.codex_rpc import CodexRPC
+        self.rpc = CodexRPC(socket='/fixture-only')
+        self.rpc.socket = Mock()
+        self.rpc.socket.is_socket.return_value = False
+        self.rpc.private_command = lambda: [sys.executable, '-c', FAKE_SERVER]
+        self.addCleanup(self.rpc.close_private)
+
+    def test_fixture_sockets_never_reach_a_real_codex(self):
+        from parking.codex_rpc import CodexRPC
+        self.assertIsNone(CodexRPC(socket='/fixture-only').private_command)
+        self.assertIsNotNone(CodexRPC().private_command)
+
+    def test_saved_thread_calls_share_one_private_process(self):
+        first = self.rpc.call('thread/read', dict(threadId='fixture-only'))
+        second = self.rpc.call('thread/turns/list', dict(threadId='fixture-only'))
+        self.assertEqual((first['method'], second['method']), ('thread/read', 'thread/turns/list'))
+        self.assertEqual(first['pid'], second['pid'])
+
+    def test_unarchive_is_submitted_once_after_authorization(self):
+        permits = []
+        result = self.rpc.call('thread/unarchive', dict(threadId='fixture-only'), mutation=True,
+                               authorize=lambda sid, turn: permits.append(sid))
+        self.assertEqual(result['method'], 'thread/unarchive')
+        self.assertEqual(permits, ['fixture-only'])
+
+    def test_live_tab_identity_is_never_asked_of_a_private_server(self):
+        for method in ('mcpServerStatus/list', 'thread/loaded/list', 'turn/interrupt', 'thread/archive'):
+            with self.assertRaises(ParkingError) as caught: self.rpc.call(method, {})
+            self.assertIn('not available', str(caught.exception))
+        self.assertIsNone(self.rpc._private)
+
+    def test_missing_private_server_is_not_submitted(self):
+        from parking.model import NotSubmitted
+        self.rpc.private_command = lambda: ['/fixture-only/missing-codex', 'app-server']
+        with self.assertRaises(NotSubmitted):
+            self.rpc.call('thread/unarchive', dict(threadId='fixture-only'), mutation=True, authorize=lambda *a: None)
+
+    def test_lost_reply_is_uncertain_and_the_process_is_not_reused(self):
+        import parking.codex_rpc as module
+        from unittest.mock import patch
+        first = self.rpc.call('thread/read', dict(threadId='fixture-only'))
+        with patch.object(module, 'PRIVATE_METHODS', module.PRIVATE_METHODS + ('thread/silent',)):
+            with self.assertRaises(Uncertain): self.rpc.call('thread/silent', {})
+        self.assertIsNone(self.rpc._private)
+        self.assertNotEqual(self.rpc.call('thread/read', dict(threadId='fixture-only'))['pid'], first['pid'])
+
+    def test_shared_server_is_preferred_and_the_private_one_closed(self):
+        from unittest.mock import Mock, patch
+        self.rpc.call('thread/read', dict(threadId='fixture-only'))
+        process = self.rpc._private.process
+        shared = Mock(); shared.initialized = True
+        shared.receive.side_effect = lambda: dict(id=self.rpc._next_id, result=dict(method='shared'))
+        self.rpc.socket.is_socket.return_value = True
+        with patch('parking.codex_rpc.LocalWebSocket', return_value=shared):
+            self.assertEqual(self.rpc.call('thread/read', dict(threadId='fixture-only'))['method'], 'shared')
+        self.assertIsNone(self.rpc._private)
+        self.assertIsNotNone(process.poll())
+        shared.close.assert_called_once()
+
+    def test_socket_left_by_a_dead_server_falls_back_for_saved_threads_only(self):
+        from unittest.mock import patch
+        self.rpc.socket.is_socket.return_value = True
+        with patch('parking.codex_rpc.LocalWebSocket', side_effect=ConnectionRefusedError('gone')):
+            self.assertEqual(self.rpc.call('thread/read', dict(threadId='fixture-only'))['method'], 'thread/read')
+            with self.assertRaises(ConnectionRefusedError): self.rpc.call('mcpServerStatus/list', {})
+
